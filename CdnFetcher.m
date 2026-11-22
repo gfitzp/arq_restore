@@ -53,10 +53,19 @@
         _domain = [config objectForKey:@"CDN_DOMAIN"];
         _keyPairId = [config objectForKey:@"CDN_KEY_PAIR_ID"];
         _bucket = [config objectForKey:@"CDN_BUCKET"];
-        NSString *privateKeyPath = [config objectForKey:@"CDN_PRIVATE_KEY"];
+        NSString *privateKeyPath = [[config objectForKey:@"CDN_PRIVATE_KEY"] stringByExpandingTildeInPath];
         if ([_domain length] == 0 || [_keyPairId length] == 0 || [privateKeyPath length] == 0) {
             SETNSERROR([self errorDomain], -1, @"CDN config %@ is missing CDN_DOMAIN, CDN_KEY_PAIR_ID or CDN_PRIVATE_KEY", theConfigPath);
             return nil;
+        }
+        if (![[NSFileManager defaultManager] fileExistsAtPath:privateKeyPath]) {
+            // The config records an absolute path from the machine that ran the setup
+            // script. If the config directory was copied to another machine or user
+            // account, use the key file sitting next to the config instead.
+            NSString *siblingPath = [[theConfigPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:[privateKeyPath lastPathComponent]];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:siblingPath]) {
+                privateKeyPath = siblingPath;
+            }
         }
 
         NSData *pemData = [NSData dataWithContentsOfFile:privateKeyPath];

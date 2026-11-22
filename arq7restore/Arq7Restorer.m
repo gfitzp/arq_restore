@@ -471,6 +471,19 @@
             _lastExtensionDate = [NSDate date];
         }
 
+        // If the round stopped checking only because the status-check budget ran out
+        // while files were still being restored, more objects are probably thawed
+        // already: start the next round immediately rather than idling for the poll
+        // interval (which on a large restore would add a full interval per
+        // HEAD_BUDGET_PER_ROUND objects).
+        if (headBudget == 0 && restoredThisRound > 0) {
+            printf("round %lu (%.1f hours elapsed): restored %lu files this round; %lu still to check; continuing\n",
+                   (unsigned long)round, -[startDate timeIntervalSinceNow] / 3600.0,
+                   (unsigned long)restoredThisRound, (unsigned long)waitingCount);
+            fflush(stdout);
+            continue;
+        }
+
         printf("round %lu (%.1f hours elapsed): restored %lu files this round; %lu waiting on thaw; next check in %lu minutes\n",
                (unsigned long)round, -[startDate timeIntervalSinceNow] / 3600.0,
                (unsigned long)restoredThisRound, (unsigned long)waitingCount, (unsigned long)_pollMinutes);
