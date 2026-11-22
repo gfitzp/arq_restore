@@ -68,9 +68,24 @@ flat-rate pricing plan ("Pricing plans" page — Pro at $15/month covers 50 TB o
 transfer and 10M requests, ample for this workload). Without a plan, transfers
 bill at ~$0.085/GB pay-as-you-go rates.
 
-If your public IP changes mid-restore, update the WAF IP set (console → WAF &
-Shield → IP sets → `arq-restore-cdn-ipset`) and re-issue signed URLs (automatic,
-they're generated per request).
+The WAF only admits the public IP of the machine that ran setup. To restore
+from a different network, or if your public IP changes mid-restore (symptom:
+`CDN HTTP 403`), replace the allowlist:
+
+    ADMIN_PROFILE=youradminprofile ./update-waf-ip.sh                          # this machine's current IP
+    ADMIN_PROFILE=youradminprofile ALLOWED_CIDRS=203.0.113.7/32 ./update-waf-ip.sh
+
+or edit it in the console (WAF & Shield → IP sets → `arq-restore-cdn-ipset`).
+Signed URLs need no action; they're generated per request.
+
+## Restoring from a different Mac
+
+Copy the `arq_restore` binary plus `cdn-config.env` and
+`cloudfront_private_key.pem` (keep them together in `~/.arq_restore_cdn/`; the
+key is found next to the config even if the recorded absolute path differs).
+Targets and passwords live in the login keychain and do not transfer: run
+`addtarget` again on the new machine and enter the encryption password once.
+Then put that machine's public IP on the WAF allowlist as above.
 
 ## Teardown
 
