@@ -461,13 +461,20 @@
                 }
             }
             printf("extending restore window of %lu still-needed objects\n", (unsigned long)[stillNeeded count]);
+            unsigned long long extended = 0;
+            unsigned long long stillRestoring = 0;
+            unsigned long long extensionFailures = 0;
             [Arq7ThawRequester requestRestoreOfObjectPaths:[stillNeeded allObjects]
                                           targetConnection:_conn
                                                       days:_glacierRestoreDays
                                                       tier:_glacierRetrievalTier
-                                                 requested:NULL
-                                         alreadyInProgress:NULL
-                                                    failed:NULL];
+                                                 requested:&extended
+                                         alreadyInProgress:&stillRestoring
+                                                    failed:&extensionFailures];
+            // The requester only prints progress every 1,000 requests, so always
+            // report the final outcome of the sweep.
+            printf("restore requests: %llu requested or extended, %llu already restoring, %llu failed\n",
+                   extended, stillRestoring, extensionFailures);
             _lastExtensionDate = [NSDate date];
         }
 
