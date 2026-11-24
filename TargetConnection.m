@@ -86,6 +86,13 @@ static CdnFetcher *theSharedCdnFetcher = nil;
 - (Item *)itemAtPath:(NSString *)thePath targetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD error:(NSError **)error {
     return [[self remoteFS:error] itemAtPath:thePath targetConnectionDelegate:theTCD error:error];
 }
+- (NSDictionary *)itemsByNameWithRestoreStatusAtPath:(NSString *)thePath targetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD error:(NSError **)error {
+    RemoteFS *remoteFS = [self remoteFS:error];
+    if (remoteFS == nil) {
+        return nil;
+    }
+    return [remoteFS itemsByNameWithRestoreStatusInDirectory:thePath targetConnectionDelegate:theTCD error:error];
+}
 - (NSDictionary *)itemsByNameAtPath:(NSString *)thePath targetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD error:(NSError **)error {
     return [[self remoteFS:error] itemsByNameInDirectory:thePath targetConnectionDelegate:theTCD error:error];
 }

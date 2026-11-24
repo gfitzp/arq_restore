@@ -47,12 +47,17 @@
     NSString *escapedS3ObjectPathPrefix;
 	BOOL isTruncated;
 	NSString *marker;
+    BOOL includeRestoreStatus;
 }
 - (id)initWithS3AuthorizationProvider:(id <S3AuthorizationProvider>)theSAP
                              endpoint:(NSURL *)theEndpoint
                                  path:(NSString *)thePath
                             delimiter:(NSString *)theDelimiter
              targetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD;
+
+// When YES, asks S3 to include each object's Glacier restore status in the listing
+// (sets Item.restoreStatus). Must be set before calling itemsByName:.
+- (void)setIncludeRestoreStatus:(BOOL)theIncludeRestoreStatus;
 
 - (NSDictionary *)itemsByName:(NSError **)error;
 @end

@@ -48,7 +48,7 @@ static void printUsage(const char *exeName) {
     fprintf(stderr, "\t%s [-l loglevel] listtree [-record id] [-recursive] <target_nickname> <computer_uuid> <folder_uuid> [relative_path]\n", exeName);
     fprintf(stderr, "\t\t(lists one folder level; pass a relative_path to browse deeper, -recursive for the full subtree)\n");
     fprintf(stderr, "\t%s [-l loglevel] listbackups <target_nickname> <computer_uuid> <folder_uuid>\n", exeName);
-    fprintf(stderr, "\t%s [-l loglevel] restore [-record id] [-cdn] [-tier bulk|standard|expedited] [-days n] [-poll n] <target_nickname> <computer_uuid> <folder_uuid> [relative_path]\n", exeName);
+    fprintf(stderr, "\t%s [-l loglevel] restore [-record id] [-cdn] [-jobs n] [-tier bulk|standard|expedited] [-days n] [-poll n] <target_nickname> <computer_uuid> <folder_uuid> [relative_path]\n", exeName);
     fprintf(stderr, "\t%s [-l loglevel] thaw [-record id] [-cdn] [-tier bulk|standard|expedited] [-days n] [-status] [-replan] <target_nickname> <computer_uuid> <folder_uuid> [relative_path]\n", exeName);
     fprintf(stderr, "\t%s [-l loglevel] cdnurl <object_key> [expiry_seconds]\n", exeName);
     fprintf(stderr, "\t%s [-l loglevel] clearcache <target_nickname>\n", exeName);
@@ -56,11 +56,12 @@ static void printUsage(const char *exeName) {
     fprintf(stderr, "listbackups shows the record_id and date of every backup snapshot; pass\n");
     fprintf(stderr, "-record <record_id> to restore or thaw a specific snapshot instead of the latest.\n");
     fprintf(stderr, "\n");
-    fprintf(stderr, "restore automatically requests Glacier/Deep Archive restores of archived objects\n");
-    fprintf(stderr, "(default: bulk tier, 2 days), downloads files as their objects thaw (checking\n");
-    fprintf(stderr, "every -poll minutes, default 30), and keeps extending the restore window of\n");
-    fprintf(stderr, "objects it still needs. It can be interrupted and re-run; files already restored\n");
-    fprintf(stderr, "are skipped. thaw issues the same restore requests without downloading anything\n");
+    fprintf(stderr, "restore checks which archived objects are already thawed, requests Glacier/Deep\n");
+    fprintf(stderr, "Archive restores for the rest in the background (default: bulk tier, 2 days),\n");
+    fprintf(stderr, "downloads files as their objects thaw (-jobs files at a time, default 8;\n");
+    fprintf(stderr, "checking every -poll minutes, default 30), and keeps extending the restore\n");
+    fprintf(stderr, "window of thawed objects it still needs. It can be interrupted and re-run;\n");
+    fprintf(stderr, "files already restored are skipped. thaw issues the same restore requests without downloading anything\n");
     fprintf(stderr, "(useful for pre-warming); -status samples thaw progress.\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "-cdn downloads object data through the CloudFront distribution created by\n");

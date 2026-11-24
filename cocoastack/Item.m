@@ -46,6 +46,7 @@
 @synthesize storageClass;
 @synthesize checksum;
 @synthesize createdDate;
+@synthesize restoreStatus;
 
 #pragma mark NSCopying
 - (id)copyWithZone:(NSZone *)zone {

@@ -18,6 +18,7 @@
             glacierRetrievalTier:(int)theGlacierRetrievalTier
               glacierRestoreDays:(NSUInteger)theGlacierRestoreDays
                      pollMinutes:(NSUInteger)thePollMinutes
+                            jobs:(NSUInteger)theJobs
                         delegate:(id <TargetConnectionDelegate>)theDelegate;
 
 // Runs the restore synchronously, requesting Glacier/Deep Archive restores of any

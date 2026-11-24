@@ -59,6 +59,10 @@
     }
     return self;
 }
+- (void)setIncludeRestoreStatus:(BOOL)theIncludeRestoreStatus {
+    includeRestoreStatus = theIncludeRestoreStatus;
+}
+
 - (NSDictionary *)itemsByName:(NSError **)error {
     if (![path hasPrefix:@"/"]) {
         SETNSERROR([S3Service errorDomain], -1, @"path must start with '/'");
@@ -113,6 +117,9 @@
     S3Request *s3r = [[S3Request alloc] initWithMethod:@"GET" endpoint:endpoint path:[NSString stringWithFormat:@"/%@/", s3BucketName] queryString:queryString authorizationProvider:sap error:error];
     if (s3r == nil) {
         return nil;
+    }
+    if (includeRestoreStatus) {
+        [s3r setRequestHeader:@"RestoreStatus" forKey:@"x-amz-optional-object-attributes"];
     }
     NSError *myError = nil;
     NSData *response = [s3r dataWithTargetConnectionDelegate:targetConnectionDelegate error:&myError];
@@ -194,6 +201,15 @@
             storageClass = @"STANDARD";
         }
         item.storageClass = storageClass;
+
+        if (includeRestoreStatus) {
+            // <RestoreStatus><IsRestoreInProgress>true|false</IsRestoreInProgress>[<RestoreExpiryDate>...]</RestoreStatus>
+            // is present only for archived objects that have a restore requested or completed.
+            NSString *inProgress = [[[objectNode nodesForXPath:@"RestoreStatus/IsRestoreInProgress" error:NULL] lastObject] stringValue];
+            if (inProgress != nil) {
+                item.restoreStatus = [inProgress isEqualToString:@"true"] ? kItemRestoreStatusInProgress : kItemRestoreStatusRestored;
+            }
+        }
         
         NSString *etag = [[[objectNode nodesForXPath:@"ETag" error:NULL] lastObject] stringValue];
         if (etag != nil) {

@@ -83,6 +83,7 @@ static NSString *ENCRYPTION_PASSWORD_KEYCHAIN_LABEL = @"arq_restore backup encry
 #define BUFSIZE (65536)
 #define DEFAULT_GLACIER_RESTORE_DAYS (2)
 #define DEFAULT_THAW_POLL_MINUTES (30)
+#define DEFAULT_DOWNLOAD_JOBS (8)
 #define THAW_STATUS_SAMPLE_SIZE (500)
 
 @implementation ArqRestoreCommand
@@ -557,7 +558,7 @@ static NSString *ENCRYPTION_PASSWORD_KEYCHAIN_LABEL = @"arq_restore backup encry
 - (BOOL)listTree:(NSArray *)args error:(NSError **)error {
     NSString *backupRecordId = nil;
     BOOL recursive = NO;
-    args = [self argsByStrippingGlacierOptions:args tier:NULL days:NULL pollMinutes:NULL recordId:&backupRecordId recursive:&recursive cdn:NULL replan:NULL statusOnly:NULL error:error];
+    args = [self argsByStrippingGlacierOptions:args tier:NULL days:NULL pollMinutes:NULL jobs:NULL recordId:&backupRecordId recursive:&recursive cdn:NULL replan:NULL statusOnly:NULL error:error];
     if (args == nil) {
         return NO;
     }
@@ -847,7 +848,7 @@ static NSString *ENCRYPTION_PASSWORD_KEYCHAIN_LABEL = @"arq_restore backup encry
 // Strips -tier <bulk|standard|expedited>, -days <n>, -poll <minutes>, -record <id>,
 // -recursive, -cdn, -replan and -status from theArgs, returning the remaining
 // positional arguments. Pass NULL for options a command doesn't accept.
-- (NSArray *)argsByStrippingGlacierOptions:(NSArray *)theArgs tier:(int *)outTier days:(NSUInteger *)outDays pollMinutes:(NSUInteger *)outPollMinutes recordId:(NSString **)outRecordId recursive:(BOOL *)outRecursive cdn:(BOOL *)outCdn replan:(BOOL *)outReplan statusOnly:(BOOL *)outStatusOnly error:(NSError **)error {
+- (NSArray *)argsByStrippingGlacierOptions:(NSArray *)theArgs tier:(int *)outTier days:(NSUInteger *)outDays pollMinutes:(NSUInteger *)outPollMinutes jobs:(NSUInteger *)outJobs recordId:(NSString **)outRecordId recursive:(BOOL *)outRecursive cdn:(BOOL *)outCdn replan:(BOOL *)outReplan statusOnly:(BOOL *)outStatusOnly error:(NSError **)error {
     NSMutableArray *ret = [NSMutableArray array];
     NSUInteger i = 0;
     while (i < [theArgs count]) {
@@ -862,6 +863,22 @@ static NSString *ENCRYPTION_PASSWORD_KEYCHAIN_LABEL = @"arq_restore backup encry
                 return nil;
             }
             *outRecordId = [theArgs objectAtIndex:i + 1];
+            i += 2;
+        } else if ([arg isEqualToString:@"-jobs"]) {
+            if (outJobs == NULL) {
+                SETNSERROR([self errorDomain], ERROR_USAGE, @"%@ is not valid for this command", arg);
+                return nil;
+            }
+            if (i + 1 >= [theArgs count]) {
+                SETNSERROR([self errorDomain], ERROR_USAGE, @"missing value for %@", arg);
+                return nil;
+            }
+            NSInteger jobs = [[theArgs objectAtIndex:i + 1] integerValue];
+            if (jobs < 1 || jobs > 64) {
+                SETNSERROR([self errorDomain], ERROR_USAGE, @"invalid -jobs value '%@' (expected 1 to 64)", [theArgs objectAtIndex:i + 1]);
+                return nil;
+            }
+            *outJobs = (NSUInteger)jobs;
             i += 2;
         } else if ([arg isEqualToString:@"-poll"]) {
             if (outPollMinutes == NULL) {
@@ -1195,7 +1212,7 @@ static NSString *ENCRYPTION_PASSWORD_KEYCHAIN_LABEL = @"arq_restore backup encry
     BOOL statusOnly = NO;
     BOOL useCdn = NO;
     NSString *backupRecordId = nil;
-    args = [self argsByStrippingGlacierOptions:args tier:&glacierRetrievalTier days:&glacierRestoreDays pollMinutes:NULL recordId:&backupRecordId recursive:NULL cdn:&useCdn replan:&replan statusOnly:&statusOnly error:error];
+    args = [self argsByStrippingGlacierOptions:args tier:&glacierRetrievalTier days:&glacierRestoreDays pollMinutes:NULL jobs:NULL recordId:&backupRecordId recursive:NULL cdn:&useCdn replan:&replan statusOnly:&statusOnly error:error];
     if (args == nil) {
         return NO;
     }
@@ -1368,9 +1385,10 @@ static NSString *ENCRYPTION_PASSWORD_KEYCHAIN_LABEL = @"arq_restore backup encry
     int glacierRetrievalTier = GLACIER_RETRIEVAL_TIER_BULK;
     NSUInteger glacierRestoreDays = DEFAULT_GLACIER_RESTORE_DAYS;
     NSUInteger pollMinutes = DEFAULT_THAW_POLL_MINUTES;
+    NSUInteger downloadJobs = DEFAULT_DOWNLOAD_JOBS;
     BOOL useCdn = NO;
     NSString *backupRecordId = nil;
-    args = [self argsByStrippingGlacierOptions:args tier:&glacierRetrievalTier days:&glacierRestoreDays pollMinutes:&pollMinutes recordId:&backupRecordId recursive:NULL cdn:&useCdn replan:NULL statusOnly:NULL error:error];
+    args = [self argsByStrippingGlacierOptions:args tier:&glacierRetrievalTier days:&glacierRestoreDays pollMinutes:&pollMinutes jobs:&downloadJobs recordId:&backupRecordId recursive:NULL cdn:&useCdn replan:NULL statusOnly:NULL error:error];
     if (args == nil) {
         return NO;
     }
@@ -1446,6 +1464,7 @@ static NSString *ENCRYPTION_PASSWORD_KEYCHAIN_LABEL = @"arq_restore backup encry
                                                        glacierRetrievalTier:glacierRetrievalTier
                                                          glacierRestoreDays:glacierRestoreDays
                                                                 pollMinutes:pollMinutes
+                                                                       jobs:downloadJobs
                                                                    delegate:nil];
             return [restorer restore:error];
         }

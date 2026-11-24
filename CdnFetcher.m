@@ -94,6 +94,7 @@
         sessionConfig.timeoutIntervalForRequest = CDN_REQUEST_TIMEOUT;
         sessionConfig.timeoutIntervalForResource = CDN_RESOURCE_TIMEOUT;
         sessionConfig.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        sessionConfig.HTTPMaximumConnectionsPerHost = 32;   // downloads run several files in parallel
         _session = [NSURLSession sessionWithConfiguration:sessionConfig];
     }
     return self;

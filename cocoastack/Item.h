@@ -32,6 +32,9 @@
 
 @class BufferedInputStream;
 
+#define kItemRestoreStatusInProgress (@"in-progress")
+#define kItemRestoreStatusRestored (@"restored")
+
 @interface Item : NSObject <NSCopying> {
     NSString *itemId;
     NSString *parentId;
@@ -42,6 +45,7 @@
     NSDate *createdDate; // Not always available. Used in Google Drive.
     NSString *storageClass;
     NSString *checksum;
+    NSString *restoreStatus;
 }
 
 @property(strong) NSString *itemId;
@@ -53,5 +57,8 @@
 @property(strong) NSDate *createdDate;
 @property(strong) NSString *storageClass;
 @property(strong) NSString *checksum;
+// Only set by S3 listings that ask for it: nil = no restore requested (or not
+// applicable), kItemRestoreStatusInProgress, or kItemRestoreStatusRestored.
+@property(strong) NSString *restoreStatus;
 
 @end

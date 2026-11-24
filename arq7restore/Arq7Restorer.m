@@ -18,10 +18,6 @@
 #include <sys/stat.h>
 #include <utime.h>
 
-// Cap on restore-status HEAD requests per polling round; objects confirmed
-// restored are cached for the life of the run so the total overhead stays
-// bounded at roughly one successful HEAD per archived object.
-#define HEAD_BUDGET_PER_ROUND (5000)
 // Reissue restore requests for still-needed objects this often so their
 // restore windows never lapse mid-restore (extensions are billed as GETs).
 #define EXTENSION_INTERVAL_SECONDS (12 * 3600)
@@ -53,12 +49,18 @@
     Arq7BlobReader *_blobReader;
     NSMutableArray *_fileItems;         // Arq7RestoreWorkItem, walk order
     NSMutableArray *_dirItems;          // Arq7RestoreWorkItem, parents before children
-    NSSet *_archivedObjectPaths;
-    NSMutableSet *_readyObjectPaths;    // archived objects confirmed restored
+    NSUInteger _jobs;
+    NSMutableSet *_archivedObjectPaths;     // objects seen in GLACIER/DEEP_ARCHIVE
+    NSMutableSet *_nonArchivedObjectPaths;  // objects that can be read without a restore
+    NSMutableSet *_readyObjectPaths;        // archived objects confirmed restored
     NSDate *_lastExtensionDate;
     Spinner *_spinner;
     NSUInteger _collectedCount;
-    BOOL _extensionInProgress;          // guarded by @synchronized(self)
+    BOOL _sweepInProgress;                  // a background request sweep is running; guarded by @synchronized(self)
+    NSLock *_progressLock;                  // guards the download progress counters below
+    NSUInteger _roundFilesTotal;
+    NSUInteger _roundFilesDone;
+    unsigned long long _roundBytesFetched;
 }
 @end
 
@@ -75,8 +77,11 @@
             glacierRetrievalTier:(int)theGlacierRetrievalTier
               glacierRestoreDays:(NSUInteger)theGlacierRestoreDays
                      pollMinutes:(NSUInteger)thePollMinutes
+                            jobs:(NSUInteger)theJobs
                         delegate:(id <TargetConnectionDelegate>)theDelegate {
     if (self = [super init]) {
+        _jobs = theJobs > 0 ? theJobs : 1;
+        _progressLock = [[NSLock alloc] init];
         _planUUID = thePlanUUID;
         _folderUUID = theFolderUUID;
         _conn = theConn;
@@ -290,276 +295,336 @@
     [theArray addObject:[NSString stringWithFormat:@"%@%@", [_conn pathPrefix], theBlobLoc.relativePath]];
 }
 
-- (BOOL)runRestoreLoop:(NSError **)error {
-    // Universe of objects referenced by the files to restore.
-    NSMutableSet *allObjectPaths = [NSMutableSet set];
-    for (Arq7RestoreWorkItem *item in _fileItems) {
-        [allObjectPaths addObjectsFromArray:[self objectPathsForNode:item.node]];
-    }
+// Updates the download progress shown by the spinner. Called from download workers.
+- (void)noteFetchedBytes:(unsigned long long)theBytes {
+    [_progressLock lock];
+    _roundBytesFetched += theBytes;
+    NSString *label = [NSString stringWithFormat:@"downloading: %lu of %lu ready files done, %@ fetched this round",
+                       (unsigned long)_roundFilesDone, (unsigned long)_roundFilesTotal, [ByteSize descriptionForSize:_roundBytesFetched]];
+    [_progressLock unlock];
+    [_spinner setLabel:label];
+}
 
-    // Determine which referenced objects are archived, from directory listings.
-    NSMutableSet *archived = [NSMutableSet set];
+// Lists (in parallel, uncached) the directories containing theObjectPaths and returns
+// objectPath -> Item for those that were found. Items carry storageClass and, on S3,
+// restoreStatus. Directories that could not be listed are added to outFailedDirectories.
+- (NSDictionary *)itemsForObjectPaths:(NSSet *)theObjectPaths failedDirectories:(NSMutableSet *)outFailedDirectories {
     NSMutableSet *parentDirs = [NSMutableSet set];
-    for (NSString *objectPath in allObjectPaths) {
+    for (NSString *objectPath in theObjectPaths) {
         [parentDirs addObject:[objectPath stringByDeletingLastPathComponent]];
     }
-    NSUInteger listedDirCount = 0;
-    [_spinner start:@"checking storage classes"];
-    for (NSString *dir in parentDirs) {
-        listedDirCount++;
-        [_spinner setLabel:[NSString stringWithFormat:@"checking storage classes (%lu of %lu directories)", (unsigned long)listedDirCount, (unsigned long)[parentDirs count]]];
-        NSError *myError = nil;
-        NSDictionary *itemsByName = nil;
-        for (int attempt = 1; attempt <= 3 && itemsByName == nil; attempt++) {
-            if (attempt > 1) {
-                [NSThread sleepForTimeInterval:5.0 * attempt];
+    NSArray *dirs = [parentDirs allObjects];
+    NSMutableDictionary *ret = [NSMutableDictionary dictionary];
+    NSLock *lock = [[NSLock alloc] init];
+    __block NSUInteger listedCount = 0;
+    dispatch_apply([dirs count], dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t idx) {
+        @autoreleasepool {
+            NSString *dir = [dirs objectAtIndex:idx];
+            NSDictionary *itemsByName = nil;
+            NSError *myError = nil;
+            for (int attempt = 1; attempt <= 3 && itemsByName == nil; attempt++) {
+                if (attempt > 1) {
+                    [NSThread sleepForTimeInterval:3.0 * attempt];
+                }
+                itemsByName = [self->_conn itemsByNameWithRestoreStatusAtPath:dir targetConnectionDelegate:self->_delegate error:&myError];
             }
-            itemsByName = [_conn itemsByNameAtPath:dir targetConnectionDelegate:_delegate error:&myError];
+            [lock lock];
+            if (itemsByName == nil) {
+                HSLogWarn(@"unable to list %@: %@", dir, myError);
+                [outFailedDirectories addObject:dir];
+            } else {
+                for (NSString *name in itemsByName) {
+                    NSString *itemPath = [dir stringByAppendingPathComponent:name];
+                    if ([theObjectPaths containsObject:itemPath]) {
+                        [ret setObject:[itemsByName objectForKey:name] forKey:itemPath];
+                    }
+                }
+            }
+            listedCount++;
+            NSString *label = [NSString stringWithFormat:@"checking restore status (%lu of %lu directories)", (unsigned long)listedCount, (unsigned long)[dirs count]];
+            [lock unlock];
+            [self->_spinner setLabel:label];
         }
-        if (itemsByName == nil) {
-            // Without the listing we can't tell which objects are archived, and
-            // guessing wrong makes their files fail instead of waiting for a thaw.
-            [_spinner stop];
-            SETNSERROR([self errorDomain], -1, @"unable to list %@ to check storage classes (%@); re-run the restore to try again", dir, [myError localizedDescription]);
+    });
+    return ret;
+}
+
+// Issues restore requests for theObjectPaths on a background queue (one sweep at a
+// time) so that status checks and downloads continue meanwhile. Returns NO if a sweep
+// is already running.
+- (BOOL)startBackgroundSweepOfObjectPaths:(NSArray *)theObjectPaths description:(NSString *)theDescription {
+    @synchronized(self) {
+        if (_sweepInProgress) {
             return NO;
         }
-        for (NSString *name in itemsByName) {
-            NSString *itemPath = [dir stringByAppendingPathComponent:name];
-            if (![allObjectPaths containsObject:itemPath]) {
-                continue;
+        _sweepInProgress = YES;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        unsigned long long requested = 0;
+        unsigned long long alreadyRestoring = 0;
+        unsigned long long failed = 0;
+        [Arq7ThawRequester requestRestoreOfObjectPaths:theObjectPaths
+                                      targetConnection:self->_conn
+                                                  days:self->_glacierRestoreDays
+                                                  tier:self->_glacierRetrievalTier
+                                          showProgress:NO
+                                             requested:&requested
+                                     alreadyInProgress:&alreadyRestoring
+                                                failed:&failed];
+        [self->_spinner printLine:[NSString stringWithFormat:@"%@ finished: %llu requested or extended, %llu already restoring, %llu failed",
+                                   theDescription, requested, alreadyRestoring, failed]];
+        @synchronized(self) {
+            self->_sweepInProgress = NO;
+        }
+    });
+    return YES;
+}
+
+// Restores theItems with up to _jobs downloads in parallel. Failed items get their
+// attempt count bumped and are returned.
+- (NSArray *)restoreItemsInParallel:(NSArray *)theItems restoredBytes:(unsigned long long *)outRestoredBytes {
+    [_progressLock lock];
+    _roundFilesTotal = [theItems count];
+    _roundFilesDone = 0;
+    _roundBytesFetched = 0;
+    [_progressLock unlock];
+
+    NSMutableArray *failedItems = [NSMutableArray array];
+    __block unsigned long long restoredBytes = 0;
+    NSLock *resultLock = [[NSLock alloc] init];
+    dispatch_semaphore_t slots = dispatch_semaphore_create((long)_jobs);
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    for (Arq7RestoreWorkItem *item in theItems) {
+        dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
+        dispatch_group_async(group, queue, ^{
+            @autoreleasepool {
+                NSError *fileError = nil;
+                BOOL ok = [self restoreFile:item.node toPath:item.destPath error:&fileError];
+                [resultLock lock];
+                if (ok) {
+                    item.restored = YES;
+                    restoredBytes += [item.node isSparse] ? [item.node sparseLogicalSize] : [item.node itemSize];
+                } else {
+                    item.attempts++;
+                    [failedItems addObject:item];
+                    [self->_spinner printLine:[NSString stringWithFormat:@"error restoring %@: %@", item.destPath, [fileError localizedDescription]]];
+                    if (item.attempts >= MAX_FILE_ATTEMPTS) {
+                        [self->_spinner printLine:[NSString stringWithFormat:@"giving up on %@ after %d attempts", item.destPath, MAX_FILE_ATTEMPTS]];
+                    }
+                }
+                [resultLock unlock];
+                [self->_progressLock lock];
+                self->_roundFilesDone++;
+                [self->_progressLock unlock];
             }
-            NSString *storageClass = [[itemsByName objectForKey:name] storageClass];
-            if ([storageClass isEqualToString:@"GLACIER"] || [storageClass isEqualToString:@"DEEP_ARCHIVE"]) {
-                [archived addObject:itemPath];
+            dispatch_semaphore_signal(slots);
+        });
+    }
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    if (outRestoredBytes != NULL) {
+        *outRestoredBytes = restoredBytes;
+    }
+    return failedItems;
+}
+
+- (BOOL)isArchivedStorageClass:(NSString *)theStorageClass {
+    return [theStorageClass isEqualToString:@"GLACIER"] || [theStorageClass isEqualToString:@"DEEP_ARCHIVE"];
+}
+
+/*
+ The restore loop. Each round:
+   1. lists the directories of the objects still needed, which reports for every object
+      whether it is archived and whether its restore is done, in progress or not requested;
+   2. requests restores (in the background) for archived objects with none requested;
+   3. downloads, in parallel, every file whose objects are all readable;
+   4. keeps restored copies from expiring by extending them every 12 hours.
+ Files become downloadable as soon as their objects thaw, including objects thawed by an
+ earlier run, without waiting for the request sweep to finish.
+*/
+- (BOOL)runRestoreLoop:(NSError **)error {
+    NSDate *startDate = [NSDate date];
+    NSUInteger restoredTotal = 0;           // files downloaded and written by this run
+    NSUInteger alreadyPresentTotal = 0;     // files skipped because they were already restored
+    unsigned long long restoredBytesTotal = 0;
+    _archivedObjectPaths = [NSMutableSet set];
+    _nonArchivedObjectPaths = [NSMutableSet set];
+    _readyObjectPaths = [NSMutableSet set];
+    _lastExtensionDate = [NSDate date];
+
+    // Resume support: a file already present with the expected size is considered done.
+    [_spinner start:@"checking for files already restored"];
+    for (Arq7RestoreWorkItem *item in _fileItems) {
+        @autoreleasepool {
+            unsigned long long expectedSize = [item.node isSparse] ? [item.node sparseLogicalSize] : [item.node itemSize];
+            NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:item.destPath error:NULL];
+            if (attributes != nil
+                && [[attributes fileType] isEqualToString:NSFileTypeRegular]
+                && [attributes fileSize] == expectedSize) {
+                item.restored = YES;
+                alreadyPresentTotal++;
             }
         }
     }
     [_spinner stop];
-    _archivedObjectPaths = archived;
-    _readyObjectPaths = [NSMutableSet set];
+    printf("%lu files to restore; %lu already present and skipped\n",
+           (unsigned long)([_fileItems count] - alreadyPresentTotal), (unsigned long)alreadyPresentTotal);
+    fflush(stdout);
 
-    printf("%lu files to restore; %lu referenced objects, %lu archived in Glacier/Deep Archive\n",
-           (unsigned long)[_fileItems count], (unsigned long)[allObjectPaths count], (unsigned long)[archived count]);
-
-    if ([archived count] > 0) {
-        NSString *tierName = _glacierRetrievalTier == GLACIER_RETRIEVAL_TIER_BULK ? @"bulk"
-                           : (_glacierRetrievalTier == GLACIER_RETRIEVAL_TIER_STANDARD ? @"standard" : @"expedited");
-        printf("requesting %s-tier restore of %lu archived objects for %lu days\n",
-               [tierName UTF8String], (unsigned long)[archived count], (unsigned long)_glacierRestoreDays);
-        unsigned long long requested = 0;
-        unsigned long long alreadyInProgress = 0;
-        unsigned long long failed = 0;
-        [Arq7ThawRequester requestRestoreOfObjectPaths:[archived allObjects]
-                                      targetConnection:_conn
-                                                  days:_glacierRestoreDays
-                                                  tier:_glacierRetrievalTier
-                                             requested:&requested
-                                     alreadyInProgress:&alreadyInProgress
-                                                failed:&failed];
-        printf("restore requests: %llu requested or extended, %llu already restoring, %llu failed\n",
-               requested, alreadyInProgress, failed);
-        _lastExtensionDate = [NSDate date];
-    }
-
-    NSDate *startDate = [NSDate date];
     NSUInteger round = 0;
-    NSUInteger restoredTotal = 0;           // files downloaded and written by this run
-    NSUInteger alreadyPresentTotal = 0;     // files skipped because they were already restored
-    unsigned long long restoredBytes = 0;
+    NSUInteger permanentFailures = 0;
     while (YES) {
         round++;
         NSUInteger restoredThisRound = 0;
         NSUInteger waitingCount = 0;
-        NSUInteger permanentFailures = 0;
-        NSUInteger processedCount = 0;
-        NSUInteger headBudget = HEAD_BUDGET_PER_ROUND;
-        NSMutableSet *notReadyThisRound = [NSMutableSet set];
-
-        [_spinner start:[NSString stringWithFormat:@"round %lu: checking files", (unsigned long)round]];
-        for (Arq7RestoreWorkItem *item in _fileItems) {
-            if (item.restored) {
-                continue;
-            }
-            if (item.attempts >= MAX_FILE_ATTEMPTS) {
-                permanentFailures++;
-                continue;
-            }
-            processedCount++;
-            if (processedCount % 25 == 0) {
-                [_spinner setLabel:[NSString stringWithFormat:@"round %lu: %lu restored, %lu waiting on thaw (checking)",
-                                    (unsigned long)round, (unsigned long)restoredThisRound, (unsigned long)waitingCount]];
-            }
-            @autoreleasepool {
-                // Resume support: a file already present with the expected size is considered done.
-                unsigned long long expectedSize = [item.node isSparse] ? [item.node sparseLogicalSize] : [item.node itemSize];
-                NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:item.destPath error:NULL];
-                if (attributes != nil
-                    && [[attributes fileType] isEqualToString:NSFileTypeRegular]
-                    && [attributes fileSize] == expectedSize) {
-                    item.restored = YES;
-                    restoredThisRound++;
-                    alreadyPresentTotal++;
-                    [_spinner printLine:[NSString stringWithFormat:@"already restored %@", item.destPath]];
+        @autoreleasepool {
+            // Files still to restore, and the objects they need.
+            NSMutableArray *pendingItems = [NSMutableArray array];
+            NSMutableSet *neededObjectPaths = [NSMutableSet set];
+            permanentFailures = 0;
+            for (Arq7RestoreWorkItem *item in _fileItems) {
+                if (item.restored) {
                     continue;
                 }
+                if (item.attempts >= MAX_FILE_ATTEMPTS) {
+                    permanentFailures++;
+                    continue;
+                }
+                [pendingItems addObject:item];
+                [neededObjectPaths addObjectsFromArray:[self objectPathsForNode:item.node]];
+            }
+            if ([pendingItems count] == 0) {
+                break;
+            }
 
-                BOOL ready = YES;
-                for (NSString *objectPath in [self objectPathsForNode:item.node]) {
-                    if (![_archivedObjectPaths containsObject:objectPath] || [_readyObjectPaths containsObject:objectPath]) {
+            // 1. Find out the state of every needed object we can't already read.
+            NSMutableSet *objectPathsToCheck = [NSMutableSet setWithSet:neededObjectPaths];
+            [objectPathsToCheck minusSet:_nonArchivedObjectPaths];
+            [objectPathsToCheck minusSet:_readyObjectPaths];
+            if ([objectPathsToCheck count] > 0) {
+                [_spinner start:@"checking restore status"];
+                NSMutableSet *failedDirectories = [NSMutableSet set];
+                NSDictionary *itemsByObjectPath = [self itemsForObjectPaths:objectPathsToCheck failedDirectories:failedDirectories];
+                [_spinner stop];
+
+                NSMutableArray *objectPathsToRequest = [NSMutableArray array];
+                NSUInteger thawingCount = 0;
+                NSUInteger unknownCount = 0;
+                for (NSString *objectPath in objectPathsToCheck) {
+                    Item *objectItem = [itemsByObjectPath objectForKey:objectPath];
+                    if (objectItem == nil) {
+                        if ([failedDirectories containsObject:[objectPath stringByDeletingLastPathComponent]]) {
+                            unknownCount++;     // couldn't list it this round; check again next round
+                        } else {
+                            // Not in the listing at all; let the download report the real error.
+                            [_nonArchivedObjectPaths addObject:objectPath];
+                        }
                         continue;
                     }
-                    if ([notReadyThisRound containsObject:objectPath] || headBudget == 0) {
-                        ready = NO;
-                        break;
+                    if (![self isArchivedStorageClass:[objectItem storageClass]]) {
+                        [_nonArchivedObjectPaths addObject:objectPath];
+                        continue;
                     }
-                    headBudget--;
-                    NSError *headError = nil;
-                    NSNumber *isRestored = [_conn isObjectRestoredAtPath:objectPath delegate:_delegate error:&headError];
-                    if (isRestored == nil) {
-                        HSLogWarn(@"restore status check failed for %@: %@", objectPath, headError);
-                        [notReadyThisRound addObject:objectPath];
-                        ready = NO;
-                        break;
-                    }
-                    if ([isRestored boolValue]) {
+                    [_archivedObjectPaths addObject:objectPath];
+                    if ([[objectItem restoreStatus] isEqualToString:kItemRestoreStatusRestored]) {
                         [_readyObjectPaths addObject:objectPath];
+                    } else if ([[objectItem restoreStatus] isEqualToString:kItemRestoreStatusInProgress]) {
+                        thawingCount++;
                     } else {
-                        [notReadyThisRound addObject:objectPath];
-                        ready = NO;
-                        break;
+                        [objectPathsToRequest addObject:objectPath];
                     }
-                }
-                if (!ready) {
-                    waitingCount++;
-                    continue;
                 }
 
-                NSError *fileError = nil;
-                if ([self restoreFile:item.node toPath:item.destPath error:&fileError]) {
-                    item.restored = YES;
-                    restoredThisRound++;
-                    restoredTotal++;
-                    restoredBytes += expectedSize;
-                } else {
-                    item.attempts++;
-                    fprintf(stderr, "error restoring %s: %s\n", [item.destPath UTF8String], [[fileError localizedDescription] UTF8String]);
-                    // The download may have failed because an archived object this file
-                    // needs isn't actually thawed: its restore request was lost, or its
-                    // restored copy expired. (A status check can't tell, since an object
-                    // with no restore request reports the same as a restored one.)
-                    // Request those objects again and re-check them before the next try.
-                    NSMutableSet *archivedDependencies = [NSMutableSet set];
+                // 2. Request restores for archived objects that have none, in the background.
+                BOOL sweepStarted = NO;
+                if ([objectPathsToRequest count] > 0) {
+                    sweepStarted = [self startBackgroundSweepOfObjectPaths:objectPathsToRequest
+                                                               description:[NSString stringWithFormat:@"restore requests for %lu objects", (unsigned long)[objectPathsToRequest count]]];
+                }
+                NSMutableSet *thawedAndNeeded = [NSMutableSet setWithSet:neededObjectPaths];
+                [thawedAndNeeded intersectSet:_readyObjectPaths];
+                if ([_archivedObjectPaths count] > 0)
+                printf("round %lu (%.1f hours elapsed): %lu objects thawed, %lu thawing, %lu not yet requested%s%s\n",
+                       (unsigned long)round, -[startDate timeIntervalSinceNow] / 3600.0,
+                       (unsigned long)[thawedAndNeeded count], (unsigned long)thawingCount, (unsigned long)[objectPathsToRequest count],
+                       [objectPathsToRequest count] == 0 ? "" : (sweepStarted ? " (requesting them in the background)" : " (request sweep still running)"),
+                       unknownCount > 0 ? "; some directories could not be listed and will be re-checked" : "");
+                fflush(stdout);
+            }
+
+            // 3. Download every file whose objects are all readable.
+            NSMutableArray *readyItems = [NSMutableArray array];
+            for (Arq7RestoreWorkItem *item in pendingItems) {
+                BOOL ready = YES;
+                for (NSString *objectPath in [self objectPathsForNode:item.node]) {
+                    if (![_nonArchivedObjectPaths containsObject:objectPath] && ![_readyObjectPaths containsObject:objectPath]) {
+                        ready = NO;
+                        break;
+                    }
+                }
+                if (ready) {
+                    [readyItems addObject:item];
+                }
+            }
+            waitingCount = [pendingItems count] - [readyItems count];
+            if ([readyItems count] > 0) {
+                [_spinner start:[NSString stringWithFormat:@"downloading %lu ready files", (unsigned long)[readyItems count]]];
+                unsigned long long roundBytes = 0;
+                NSArray *failedItems = [self restoreItemsInParallel:readyItems restoredBytes:&roundBytes];
+                [_spinner stop];
+                restoredThisRound = [readyItems count] - [failedItems count];
+                restoredTotal += restoredThisRound;
+                restoredBytesTotal += roundBytes;
+                // A download may have failed because an object isn't actually readable any
+                // more (its restored copy expired): forget what we believed about the failed
+                // files' objects so the next round's listing decides again.
+                for (Arq7RestoreWorkItem *item in failedItems) {
                     for (NSString *objectPath in [self objectPathsForNode:item.node]) {
                         if ([_archivedObjectPaths containsObject:objectPath]) {
-                            [archivedDependencies addObject:objectPath];
+                            [_readyObjectPaths removeObject:objectPath];
                         }
                     }
-                    if ([archivedDependencies count] > 0) {
-                        [Arq7ThawRequester requestRestoreOfObjectPaths:[archivedDependencies allObjects]
-                                                      targetConnection:_conn
-                                                                  days:_glacierRestoreDays
-                                                                  tier:_glacierRetrievalTier
-                                                             requested:NULL
-                                                     alreadyInProgress:NULL
-                                                                failed:NULL];
-                        [_readyObjectPaths minusSet:archivedDependencies];
-                    }
-                    if (item.attempts >= MAX_FILE_ATTEMPTS) {
-                        fprintf(stderr, "giving up on %s after %d attempts\n", [item.destPath UTF8String], MAX_FILE_ATTEMPTS);
-                        permanentFailures++;
-                    } else {
+                    if (item.attempts < MAX_FILE_ATTEMPTS) {
                         waitingCount++;
                     }
                 }
             }
-        }
 
-        [_spinner stop];
-        if (waitingCount == 0) {
-            printf("\nrestore %s after %.1f hours: %lu of %lu files accounted for\n"
-                   "  %lu restored by this run (%s)\n"
-                   "  %lu already present and skipped\n"
-                   "  %lu failed\n"
-                   "  %lu folders\n",
-                   permanentFailures > 0 ? "finished WITH FAILURES" : "complete",
-                   -[startDate timeIntervalSinceNow] / 3600.0,
-                   (unsigned long)(restoredTotal + alreadyPresentTotal), (unsigned long)[_fileItems count],
-                   (unsigned long)restoredTotal, [[ByteSize descriptionForSize:restoredBytes] UTF8String],
-                   (unsigned long)alreadyPresentTotal,
-                   (unsigned long)permanentFailures,
-                   (unsigned long)[_dirItems count]);
-            fflush(stdout);
-            if (permanentFailures > 0) {
-                [self applyCollectedDirectoryMetadata];
-                SETNSERROR([self errorDomain], -1, @"%lu files could not be restored", (unsigned long)permanentFailures);
-                return NO;
-            }
-            break;
-        }
-
-        // Keep the restore window of still-needed archived objects alive. The sweep can
-        // take hours for a large restore (S3 requests are limited to a few connections),
-        // so it runs in the background while checking and downloading continue.
-        BOOL extensionInProgress = NO;
-        @synchronized(self) {
-            extensionInProgress = _extensionInProgress;
-        }
-        if (_lastExtensionDate != nil && !extensionInProgress && -[_lastExtensionDate timeIntervalSinceNow] >= EXTENSION_INTERVAL_SECONDS) {
-            NSMutableSet *stillNeeded = [NSMutableSet set];
-            for (Arq7RestoreWorkItem *item in _fileItems) {
-                if (item.restored || item.attempts >= MAX_FILE_ATTEMPTS) {
-                    continue;
-                }
-                for (NSString *objectPath in [self objectPathsForNode:item.node]) {
-                    if ([_archivedObjectPaths containsObject:objectPath]) {
-                        [stillNeeded addObject:objectPath];
+            // 4. Keep restored copies of still-needed objects from expiring.
+            if (waitingCount > 0 && -[_lastExtensionDate timeIntervalSinceNow] >= EXTENSION_INTERVAL_SECONDS) {
+                NSMutableSet *objectPathsToExtend = [NSMutableSet set];
+                for (Arq7RestoreWorkItem *item in _fileItems) {
+                    if (item.restored || item.attempts >= MAX_FILE_ATTEMPTS) {
+                        continue;
+                    }
+                    for (NSString *objectPath in [self objectPathsForNode:item.node]) {
+                        if ([_readyObjectPaths containsObject:objectPath]) {
+                            [objectPathsToExtend addObject:objectPath];
+                        }
                     }
                 }
-            }
-            NSArray *pathsToExtend = [stillNeeded allObjects];
-            printf("extending restore window of %lu still-needed objects in the background\n", (unsigned long)[pathsToExtend count]);
-            fflush(stdout);
-            @synchronized(self) {
-                _extensionInProgress = YES;
-            }
-            _lastExtensionDate = [NSDate date];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                unsigned long long extended = 0;
-                unsigned long long stillRestoring = 0;
-                unsigned long long extensionFailures = 0;
-                [Arq7ThawRequester requestRestoreOfObjectPaths:pathsToExtend
-                                              targetConnection:self->_conn
-                                                          days:self->_glacierRestoreDays
-                                                          tier:self->_glacierRetrievalTier
-                                                  showProgress:NO
-                                                     requested:&extended
-                                             alreadyInProgress:&stillRestoring
-                                                        failed:&extensionFailures];
-                [self->_spinner printLine:[NSString stringWithFormat:@"restore window extension finished: %llu requested or extended, %llu already restoring, %llu failed",
-                                           extended, stillRestoring, extensionFailures]];
-                @synchronized(self) {
-                    self->_extensionInProgress = NO;
+                if ([objectPathsToExtend count] == 0) {
+                    _lastExtensionDate = [NSDate date];
+                } else if ([self startBackgroundSweepOfObjectPaths:[objectPathsToExtend allObjects]
+                                                       description:[NSString stringWithFormat:@"restore window extension for %lu thawed objects", (unsigned long)[objectPathsToExtend count]]]) {
+                    printf("extending the restore window of %lu thawed objects in the background\n", (unsigned long)[objectPathsToExtend count]);
+                    fflush(stdout);
+                    _lastExtensionDate = [NSDate date];
                 }
-            });
+            }
         }
 
-        // If the round stopped checking only because the status-check budget ran out
-        // while files were still being restored, more objects are probably thawed
-        // already: start the next round immediately rather than idling for the poll
-        // interval (which on a large restore would add a full interval per
-        // HEAD_BUDGET_PER_ROUND objects).
-        if (headBudget == 0 && restoredThisRound > 0) {
-            printf("round %lu (%.1f hours elapsed): restored %lu files this round; %lu still to check; continuing\n",
+        if (restoredThisRound > 0) {
+            // Progress was made; more objects may have thawed meanwhile, so check again right away.
+            printf("round %lu (%.1f hours elapsed): restored %lu files; %lu still waiting\n",
                    (unsigned long)round, -[startDate timeIntervalSinceNow] / 3600.0,
                    (unsigned long)restoredThisRound, (unsigned long)waitingCount);
             fflush(stdout);
             continue;
         }
-
-        printf("round %lu (%.1f hours elapsed): restored %lu files this round; %lu waiting on thaw; next check in %lu minutes\n",
-               (unsigned long)round, -[startDate timeIntervalSinceNow] / 3600.0,
-               (unsigned long)restoredThisRound, (unsigned long)waitingCount, (unsigned long)_pollMinutes);
-        fflush(stdout);
+        if (waitingCount == 0) {
+            continue;   // nothing left that can be retried; the next pass ends the loop
+        }
         NSUInteger secondsRemaining = _pollMinutes * 60;
         [_spinner start:@""];
         while (secondsRemaining > 0) {
@@ -573,6 +638,23 @@
     }
 
     [self applyCollectedDirectoryMetadata];
+    printf("\nrestore %s after %.1f hours: %lu of %lu files accounted for\n"
+           "  %lu restored by this run (%s)\n"
+           "  %lu already present and skipped\n"
+           "  %lu failed\n"
+           "  %lu folders\n",
+           permanentFailures > 0 ? "finished WITH FAILURES" : "complete",
+           -[startDate timeIntervalSinceNow] / 3600.0,
+           (unsigned long)(restoredTotal + alreadyPresentTotal), (unsigned long)[_fileItems count],
+           (unsigned long)restoredTotal, [[ByteSize descriptionForSize:restoredBytesTotal] UTF8String],
+           (unsigned long)alreadyPresentTotal,
+           (unsigned long)permanentFailures,
+           (unsigned long)[_dirItems count]);
+    fflush(stdout);
+    if (permanentFailures > 0) {
+        SETNSERROR([self errorDomain], -1, @"%lu files could not be restored", (unsigned long)permanentFailures);
+        return NO;
+    }
     return YES;
 }
 
@@ -608,13 +690,6 @@
         return NO;
     }
 
-    unsigned long long totalStoredBytes = 0;
-    for (Arq7BlobLoc *bl in [theNode dataBlobLocs]) {
-        totalStoredBytes += [bl length];
-    }
-    unsigned long long fetchedStoredBytes = 0;
-    NSString *displayName = [thePath lastPathComponent];
-
     BOOL success = YES;
     if ([theNode isSparse]) {
         // Sparse file (Tree version >= 4): the data blobs contain only the non-hole
@@ -624,14 +699,12 @@
         NSUInteger holeIndex = 0;
         unsigned long long logicalOffset = 0;
         for (Arq7BlobLoc *blobLoc in [theNode dataBlobLocs]) {
-            [_spinner setLabel:[NSString stringWithFormat:@"downloading %@ (%@ of %@)", displayName,
-                                [ByteSize descriptionForSize:fetchedStoredBytes], [ByteSize descriptionForSize:totalStoredBytes]]];
             NSData *blobData = [_blobReader dataForBlobLoc:blobLoc error:error];
             if (blobData == nil) {
                 success = NO;
                 break;
             }
-            fetchedStoredBytes += [blobLoc length];
+            [self noteFetchedBytes:[blobLoc length]];
             NSUInteger dataOffset = 0;
             while (dataOffset < [blobData length]) {
                 while (holeIndex < [holes count]
@@ -658,14 +731,12 @@
         }
     } else {
         for (Arq7BlobLoc *blobLoc in [theNode dataBlobLocs]) {
-            [_spinner setLabel:[NSString stringWithFormat:@"downloading %@ (%@ of %@)", displayName,
-                                [ByteSize descriptionForSize:fetchedStoredBytes], [ByteSize descriptionForSize:totalStoredBytes]]];
             NSData *blobData = [_blobReader dataForBlobLoc:blobLoc error:error];
             if (blobData == nil) {
                 success = NO;
                 break;
             }
-            fetchedStoredBytes += [blobLoc length];
+            [self noteFetchedBytes:[blobLoc length]];
             [fh writeData:blobData];
         }
     }

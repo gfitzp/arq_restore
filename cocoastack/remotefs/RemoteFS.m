@@ -37,6 +37,7 @@
 #import "NSString_extra.h"
 #import "FlockFile.h"
 #import "ItemsDB.h"
+#import "S3Service.h"
 #import "RemoteFSFileDeleter.h"
 #import "ItemFSFileDeleter.h"
 
@@ -58,6 +59,12 @@
 - (Item *)itemAtPath:(NSString *)thePath targetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD error:(NSError **)error {
     Item *ret = [self doItemAtPath:thePath targetConnectionDelegate:theTCD error:error];
     return ret;
+}
+- (NSDictionary *)itemsByNameWithRestoreStatusInDirectory:(NSString *)thePath targetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD error:(NSError **)error {
+    if ([(id)itemFS respondsToSelector:@selector(itemsByNameWithRestoreStatusInDirectory:targetConnectionDelegate:error:)]) {
+        return [(id)itemFS itemsByNameWithRestoreStatusInDirectory:thePath targetConnectionDelegate:theTCD error:error];
+    }
+    return [self itemsByNameInDirectory:thePath targetConnectionDelegate:theTCD error:error];
 }
 - (NSDictionary *)itemsByNameInDirectory:(NSString *)thePath targetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD error:(NSError **)error {
     return [self itemsByNameInDirectory:thePath useCachedData:YES targetConnectionDelegate:theTCD error:error];

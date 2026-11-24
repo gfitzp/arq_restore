@@ -70,5 +70,8 @@ enum {
 - (S3Owner *)s3OwnerWithTargetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD error:(NSError **)error;
 - (NSArray *)s3BucketNamesWithTargetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD error:(NSError **)error;
 - (NSNumber *)s3BucketExists:(NSString *)s3BucketName targetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD error:(NSError **)error;
+// Uncached listing of a directory that also reports each object's Glacier restore
+// status (Item.restoreStatus) and storage class.
+- (NSDictionary *)itemsByNameWithRestoreStatusInDirectory:(NSString *)theDirectoryPath targetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD error:(NSError **)error;
 - (NSString *)locationOfS3Bucket:(NSString *)theS3BucketName targetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD error:(NSError **)error;
 @end

@@ -206,6 +206,18 @@ NSString *kS3StorageClassReducedRedundancy = @"REDUCED_REDUNDANCY";
     item.isDirectory = YES;
     return item;
 }
+- (NSDictionary *)itemsByNameWithRestoreStatusInDirectory:(NSString *)theDirectoryPath targetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD error:(NSError **)error {
+    if (![theDirectoryPath hasSuffix:@"/"]) {
+        theDirectoryPath = [theDirectoryPath stringByAppendingString:@"/"];
+    }
+    S3Lister *lister = [[S3Lister alloc] initWithS3AuthorizationProvider:sap
+                                                                 endpoint:endpoint
+                                                                     path:theDirectoryPath
+                                                                delimiter:@"/"
+                                                 targetConnectionDelegate:theTCD];
+    [lister setIncludeRestoreStatus:YES];
+    return [lister itemsByName:error];
+}
 - (NSDictionary *)itemsByNameInDirectoryItem:(Item *)theItem path:(NSString *)theDirectoryPath targetConnectionDelegate:(id <TargetConnectionDelegate>)theTCD duplicatesWereMerged:(BOOL *)duplicatesWereMerged error:(NSError **)error {
     *duplicatesWereMerged = NO;
     
