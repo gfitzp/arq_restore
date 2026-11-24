@@ -353,6 +353,9 @@
 
     NSDate *startDate = [NSDate date];
     NSUInteger round = 0;
+    NSUInteger restoredTotal = 0;           // files downloaded and written by this run
+    NSUInteger alreadyPresentTotal = 0;     // files skipped because they were already restored
+    unsigned long long restoredBytes = 0;
     while (YES) {
         round++;
         NSUInteger restoredThisRound = 0;
@@ -385,6 +388,7 @@
                     && [attributes fileSize] == expectedSize) {
                     item.restored = YES;
                     restoredThisRound++;
+                    alreadyPresentTotal++;
                     [_spinner printLine:[NSString stringWithFormat:@"already restored %@", item.destPath]];
                     continue;
                 }
@@ -424,6 +428,8 @@
                 if ([self restoreFile:item.node toPath:item.destPath error:&fileError]) {
                     item.restored = YES;
                     restoredThisRound++;
+                    restoredTotal++;
+                    restoredBytes += expectedSize;
                 } else {
                     item.attempts++;
                     fprintf(stderr, "error restoring %s: %s\n", [item.destPath UTF8String], [[fileError localizedDescription] UTF8String]);
@@ -439,6 +445,19 @@
 
         [_spinner stop];
         if (waitingCount == 0) {
+            printf("\nrestore %s after %.1f hours: %lu of %lu files accounted for\n"
+                   "  %lu restored by this run (%s)\n"
+                   "  %lu already present and skipped\n"
+                   "  %lu failed\n"
+                   "  %lu folders\n",
+                   permanentFailures > 0 ? "finished WITH FAILURES" : "complete",
+                   -[startDate timeIntervalSinceNow] / 3600.0,
+                   (unsigned long)(restoredTotal + alreadyPresentTotal), (unsigned long)[_fileItems count],
+                   (unsigned long)restoredTotal, [[ByteSize descriptionForSize:restoredBytes] UTF8String],
+                   (unsigned long)alreadyPresentTotal,
+                   (unsigned long)permanentFailures,
+                   (unsigned long)[_dirItems count]);
+            fflush(stdout);
             if (permanentFailures > 0) {
                 [self applyCollectedDirectoryMetadata];
                 SETNSERROR([self errorDomain], -1, @"%lu files could not be restored", (unsigned long)permanentFailures);
