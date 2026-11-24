@@ -242,6 +242,10 @@
 
 @implementation Arq7ThawRequester
 
+// Requests that fail (e.g. a dropped connection) are retried in up to
+// THAW_REQUEST_RETRY_PASSES further passes before being reported as failed.
+#define THAW_REQUEST_RETRY_PASSES (3)
+
 + (void)requestRestoreOfObjectPaths:(NSArray *)theObjectPaths
                    targetConnection:(TargetConnection *)theConn
                                days:(NSUInteger)theDays
@@ -251,30 +255,50 @@
                              failed:(unsigned long long *)outFailed {
     __block unsigned long long requestedCount = 0;
     __block unsigned long long alreadyInProgressCount = 0;
-    __block unsigned long long failedCount = 0;
-    NSLock *statsLock = [[NSLock alloc] init];
-    dispatch_apply([theObjectPaths count], dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t idx) {
-        NSString *objectPath = [theObjectPaths objectAtIndex:idx];
-        BOOL alreadyRestoredOrRestoring = NO;
-        NSError *myError = nil;
-        BOOL ok = [theConn restoreObjectAtPath:objectPath forDays:theDays tier:theTier alreadyRestoredOrRestoring:&alreadyRestoredOrRestoring delegate:nil error:&myError];
-        [statsLock lock];
-        if (!ok) {
-            failedCount++;
-            if (failedCount <= 5) {
-                fprintf(stderr, "restore request failed for %s: %s\n", [objectPath UTF8String], [[myError localizedDescription] UTF8String]);
+    NSArray *pendingPaths = theObjectPaths;
+    NSDictionary *errorDescriptionsByPath = [NSDictionary dictionary];
+    for (int pass = 0; pass <= THAW_REQUEST_RETRY_PASSES && [pendingPaths count] > 0; pass++) {
+        if (pass > 0) {
+            printf("retrying %lu failed restore requests (retry %d of %d)\n",
+                   (unsigned long)[pendingPaths count], pass, THAW_REQUEST_RETRY_PASSES);
+            fflush(stdout);
+            [NSThread sleepForTimeInterval:10.0 * pass * pass];
+        }
+        NSArray *passPaths = pendingPaths;
+        NSMutableDictionary *passErrors = [NSMutableDictionary dictionary];
+        __block unsigned long long done = 0;
+        NSLock *statsLock = [[NSLock alloc] init];
+        dispatch_apply([passPaths count], dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t idx) {
+            NSString *objectPath = [passPaths objectAtIndex:idx];
+            BOOL alreadyRestoredOrRestoring = NO;
+            NSError *myError = nil;
+            BOOL ok = [theConn restoreObjectAtPath:objectPath forDays:theDays tier:theTier alreadyRestoredOrRestoring:&alreadyRestoredOrRestoring delegate:nil error:&myError];
+            [statsLock lock];
+            if (!ok) {
+                NSString *description = [myError localizedDescription];
+                [passErrors setObject:(description != nil ? description : @"unknown error") forKey:objectPath];
+            } else if (alreadyRestoredOrRestoring) {
+                alreadyInProgressCount++;
+            } else {
+                requestedCount++;
             }
-        } else if (alreadyRestoredOrRestoring) {
-            alreadyInProgressCount++;
-        } else {
-            requestedCount++;
+            done++;
+            if (done % 1000 == 0) {
+                printf("issued %llu of %lu restore requests\n", done, (unsigned long)[passPaths count]);
+            }
+            [statsLock unlock];
+        });
+        errorDescriptionsByPath = passErrors;
+        pendingPaths = [passErrors allKeys];
+    }
+
+    NSUInteger shown = 0;
+    for (NSString *objectPath in errorDescriptionsByPath) {
+        if (shown++ >= 5) {
+            break;
         }
-        unsigned long long done = requestedCount + alreadyInProgressCount + failedCount;
-        if (done % 1000 == 0) {
-            printf("issued %llu of %lu restore requests\n", done, (unsigned long)[theObjectPaths count]);
-        }
-        [statsLock unlock];
-    });
+        fprintf(stderr, "restore request failed for %s: %s\n", [objectPath UTF8String], [[errorDescriptionsByPath objectForKey:objectPath] UTF8String]);
+    }
     if (outRequested != NULL) {
         *outRequested = requestedCount;
     }
@@ -282,7 +306,7 @@
         *outAlreadyInProgress = alreadyInProgressCount;
     }
     if (outFailed != NULL) {
-        *outFailed = failedCount;
+        *outFailed = [errorDescriptionsByPath count];
     }
 }
 @end

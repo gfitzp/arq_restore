@@ -308,10 +308,19 @@
         listedDirCount++;
         [_spinner setLabel:[NSString stringWithFormat:@"checking storage classes (%lu of %lu directories)", (unsigned long)listedDirCount, (unsigned long)[parentDirs count]]];
         NSError *myError = nil;
-        NSDictionary *itemsByName = [_conn itemsByNameAtPath:dir targetConnectionDelegate:_delegate error:&myError];
+        NSDictionary *itemsByName = nil;
+        for (int attempt = 1; attempt <= 3 && itemsByName == nil; attempt++) {
+            if (attempt > 1) {
+                [NSThread sleepForTimeInterval:5.0 * attempt];
+            }
+            itemsByName = [_conn itemsByNameAtPath:dir targetConnectionDelegate:_delegate error:&myError];
+        }
         if (itemsByName == nil) {
-            HSLogWarn(@"unable to list %@: %@", dir, myError);
-            continue;
+            // Without the listing we can't tell which objects are archived, and
+            // guessing wrong makes their files fail instead of waiting for a thaw.
+            [_spinner stop];
+            SETNSERROR([self errorDomain], -1, @"unable to list %@ to check storage classes (%@); re-run the restore to try again", dir, [myError localizedDescription]);
+            return NO;
         }
         for (NSString *name in itemsByName) {
             NSString *itemPath = [dir stringByAppendingPathComponent:name];
@@ -433,6 +442,27 @@
                 } else {
                     item.attempts++;
                     fprintf(stderr, "error restoring %s: %s\n", [item.destPath UTF8String], [[fileError localizedDescription] UTF8String]);
+                    // The download may have failed because an archived object this file
+                    // needs isn't actually thawed: its restore request was lost, or its
+                    // restored copy expired. (A status check can't tell, since an object
+                    // with no restore request reports the same as a restored one.)
+                    // Request those objects again and re-check them before the next try.
+                    NSMutableSet *archivedDependencies = [NSMutableSet set];
+                    for (NSString *objectPath in [self objectPathsForNode:item.node]) {
+                        if ([_archivedObjectPaths containsObject:objectPath]) {
+                            [archivedDependencies addObject:objectPath];
+                        }
+                    }
+                    if ([archivedDependencies count] > 0) {
+                        [Arq7ThawRequester requestRestoreOfObjectPaths:[archivedDependencies allObjects]
+                                                      targetConnection:_conn
+                                                                  days:_glacierRestoreDays
+                                                                  tier:_glacierRetrievalTier
+                                                             requested:NULL
+                                                     alreadyInProgress:NULL
+                                                                failed:NULL];
+                        [_readyObjectPaths minusSet:archivedDependencies];
+                    }
                     if (item.attempts >= MAX_FILE_ATTEMPTS) {
                         fprintf(stderr, "giving up on %s after %d attempts\n", [item.destPath UTF8String], MAX_FILE_ATTEMPTS);
                         permanentFailures++;
