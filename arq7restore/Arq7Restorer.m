@@ -58,6 +58,7 @@
     NSDate *_lastExtensionDate;
     Spinner *_spinner;
     NSUInteger _collectedCount;
+    BOOL _extensionInProgress;          // guarded by @synchronized(self)
 }
 @end
 
@@ -496,8 +497,14 @@
             break;
         }
 
-        // Keep the restore window of still-needed archived objects alive.
-        if (_lastExtensionDate != nil && -[_lastExtensionDate timeIntervalSinceNow] >= EXTENSION_INTERVAL_SECONDS) {
+        // Keep the restore window of still-needed archived objects alive. The sweep can
+        // take hours for a large restore (S3 requests are limited to a few connections),
+        // so it runs in the background while checking and downloading continue.
+        BOOL extensionInProgress = NO;
+        @synchronized(self) {
+            extensionInProgress = _extensionInProgress;
+        }
+        if (_lastExtensionDate != nil && !extensionInProgress && -[_lastExtensionDate timeIntervalSinceNow] >= EXTENSION_INTERVAL_SECONDS) {
             NSMutableSet *stillNeeded = [NSMutableSet set];
             for (Arq7RestoreWorkItem *item in _fileItems) {
                 if (item.restored || item.attempts >= MAX_FILE_ATTEMPTS) {
@@ -509,22 +516,31 @@
                     }
                 }
             }
-            printf("extending restore window of %lu still-needed objects\n", (unsigned long)[stillNeeded count]);
-            unsigned long long extended = 0;
-            unsigned long long stillRestoring = 0;
-            unsigned long long extensionFailures = 0;
-            [Arq7ThawRequester requestRestoreOfObjectPaths:[stillNeeded allObjects]
-                                          targetConnection:_conn
-                                                      days:_glacierRestoreDays
-                                                      tier:_glacierRetrievalTier
-                                                 requested:&extended
-                                         alreadyInProgress:&stillRestoring
-                                                    failed:&extensionFailures];
-            // The requester only prints progress every 1,000 requests, so always
-            // report the final outcome of the sweep.
-            printf("restore requests: %llu requested or extended, %llu already restoring, %llu failed\n",
-                   extended, stillRestoring, extensionFailures);
+            NSArray *pathsToExtend = [stillNeeded allObjects];
+            printf("extending restore window of %lu still-needed objects in the background\n", (unsigned long)[pathsToExtend count]);
+            fflush(stdout);
+            @synchronized(self) {
+                _extensionInProgress = YES;
+            }
             _lastExtensionDate = [NSDate date];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                unsigned long long extended = 0;
+                unsigned long long stillRestoring = 0;
+                unsigned long long extensionFailures = 0;
+                [Arq7ThawRequester requestRestoreOfObjectPaths:pathsToExtend
+                                              targetConnection:self->_conn
+                                                          days:self->_glacierRestoreDays
+                                                          tier:self->_glacierRetrievalTier
+                                                  showProgress:NO
+                                                     requested:&extended
+                                             alreadyInProgress:&stillRestoring
+                                                        failed:&extensionFailures];
+                [self->_spinner printLine:[NSString stringWithFormat:@"restore window extension finished: %llu requested or extended, %llu already restoring, %llu failed",
+                                           extended, stillRestoring, extensionFailures]];
+                @synchronized(self) {
+                    self->_extensionInProgress = NO;
+                }
+            });
         }
 
         // If the round stopped checking only because the status-check budget ran out

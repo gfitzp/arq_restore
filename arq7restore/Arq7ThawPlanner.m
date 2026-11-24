@@ -253,15 +253,29 @@
                           requested:(unsigned long long *)outRequested
                   alreadyInProgress:(unsigned long long *)outAlreadyInProgress
                              failed:(unsigned long long *)outFailed {
+    [self requestRestoreOfObjectPaths:theObjectPaths targetConnection:theConn days:theDays tier:theTier showProgress:YES
+                            requested:outRequested alreadyInProgress:outAlreadyInProgress failed:outFailed];
+}
+
++ (void)requestRestoreOfObjectPaths:(NSArray *)theObjectPaths
+                   targetConnection:(TargetConnection *)theConn
+                               days:(NSUInteger)theDays
+                               tier:(int)theTier
+                       showProgress:(BOOL)theShowProgress
+                          requested:(unsigned long long *)outRequested
+                  alreadyInProgress:(unsigned long long *)outAlreadyInProgress
+                             failed:(unsigned long long *)outFailed {
     __block unsigned long long requestedCount = 0;
     __block unsigned long long alreadyInProgressCount = 0;
     NSArray *pendingPaths = theObjectPaths;
     NSDictionary *errorDescriptionsByPath = [NSDictionary dictionary];
     for (int pass = 0; pass <= THAW_REQUEST_RETRY_PASSES && [pendingPaths count] > 0; pass++) {
-        if (pass > 0) {
+        if (pass > 0 && theShowProgress) {
             printf("retrying %lu failed restore requests (retry %d of %d)\n",
                    (unsigned long)[pendingPaths count], pass, THAW_REQUEST_RETRY_PASSES);
             fflush(stdout);
+        }
+        if (pass > 0) {
             [NSThread sleepForTimeInterval:10.0 * pass * pass];
         }
         NSArray *passPaths = pendingPaths;
@@ -283,7 +297,7 @@
                 requestedCount++;
             }
             done++;
-            if (done % 1000 == 0) {
+            if (theShowProgress && done % 1000 == 0) {
                 printf("issued %llu of %lu restore requests\n", done, (unsigned long)[passPaths count]);
             }
             [statsLock unlock];
@@ -294,7 +308,7 @@
 
     NSUInteger shown = 0;
     for (NSString *objectPath in errorDescriptionsByPath) {
-        if (shown++ >= 5) {
+        if (!theShowProgress || shown++ >= 5) {
             break;
         }
         fprintf(stderr, "restore request failed for %s: %s\n", [objectPath UTF8String], [[errorDescriptionsByPath objectForKey:objectPath] UTF8String]);
