@@ -387,7 +387,7 @@
                                      alreadyInProgress:&alreadyRestoring
                                                 failed:&failed
                                          sampleFailure:&sampleFailure];
-        [self->_spinner printLine:[NSString stringWithFormat:@"%@ finished: %llu requested or extended, %llu already restoring, %llu failed",
+        [self->_spinner printLine:[NSString stringWithFormat:@"%@ finished: %llu newly requested, %llu already thawed (window extended) or still thawing, %llu failed",
                                    theDescription, requested, alreadyRestoring, failed]];
         if (failed > 0) {
             [self->_spinner printLine:[NSString stringWithFormat:@"  the failed requests will be re-issued after the next status check; most recent error: %@", sampleFailure]];

@@ -1369,7 +1369,7 @@ static NSString *ENCRYPTION_PASSWORD_KEYCHAIN_LABEL = @"arq_restore backup encry
                                  alreadyInProgress:&alreadyInProgressCount
                                             failed:&failedCount];
 
-    printf("\nrequested or extended: %llu\nalready restoring: %llu\nfailed: %llu\n",
+    printf("\nnewly requested: %llu\nalready thawed (window extended) or still thawing: %llu\nfailed: %llu\n",
            requestedCount, alreadyInProgressCount, failedCount);
     printf("\nbulk restores from Deep Archive complete within 48 hours.\n");
     printf("check readiness with the -status flag; re-run this thaw command daily to extend\n");
