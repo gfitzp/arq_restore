@@ -48,6 +48,7 @@
 
 // As above; pass showProgress:NO to suppress the "issued n of m" and retry lines
 // (for sweeps that run in the background while other output is being printed).
+// If any requests failed, *outSampleFailure is set to the most recent error.
 + (void)requestRestoreOfObjectPaths:(NSArray *)theObjectPaths
                    targetConnection:(TargetConnection *)theConn
                                days:(NSUInteger)theDays
@@ -55,5 +56,6 @@
                        showProgress:(BOOL)theShowProgress
                           requested:(unsigned long long *)outRequested
                   alreadyInProgress:(unsigned long long *)outAlreadyInProgress
-                             failed:(unsigned long long *)outFailed;
+                             failed:(unsigned long long *)outFailed
+                      sampleFailure:(NSString **)outSampleFailure;
 @end

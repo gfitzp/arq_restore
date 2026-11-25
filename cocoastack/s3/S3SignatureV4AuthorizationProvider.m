@@ -47,10 +47,17 @@ static NSDateFormatter *g_dateFormatter = nil;
         secretKey = secret;
         awsRegion = theAWSRegion;
         signingKeysByDateString = [[NSMutableDictionary alloc] init];
-        if (g_dateFormatter == nil) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            // The credential scope date must be the UTC date, matching x-amz-date.
+            // With the local time zone, every request is rejected between midnight
+            // UTC and local midnight (or between local midnight and midnight UTC,
+            // east of Greenwich).
             g_dateFormatter = [[NSDateFormatter alloc] init];
+            [g_dateFormatter setLocale:[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"]];
+            [g_dateFormatter setTimeZone:[NSTimeZone timeZoneForSecondsFromGMT:0]];
             [g_dateFormatter setDateFormat:@"yyyyMMdd"];
-        }
+        });
         signingKeysLock = [[NSLock alloc] init];
     }
     return self;

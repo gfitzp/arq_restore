@@ -22,6 +22,7 @@
 // restore windows never lapse mid-restore (extensions are billed as GETs).
 #define EXTENSION_INTERVAL_SECONDS (12 * 3600)
 #define MAX_FILE_ATTEMPTS (3)
+#define LISTING_CONSECUTIVE_FAILURE_LIMIT (16)
 
 
 @interface Arq7RestoreWorkItem : NSObject
@@ -308,7 +309,7 @@
 // Lists (in parallel, uncached) the directories containing theObjectPaths and returns
 // objectPath -> Item for those that were found. Items carry storageClass and, on S3,
 // restoreStatus. Directories that could not be listed are added to outFailedDirectories.
-- (NSDictionary *)itemsForObjectPaths:(NSSet *)theObjectPaths failedDirectories:(NSMutableSet *)outFailedDirectories {
+- (NSDictionary *)itemsForObjectPaths:(NSSet *)theObjectPaths failedDirectories:(NSMutableSet *)outFailedDirectories sampleFailure:(NSString **)outSampleFailure {
     NSMutableSet *parentDirs = [NSMutableSet set];
     for (NSString *objectPath in theObjectPaths) {
         [parentDirs addObject:[objectPath stringByDeletingLastPathComponent]];
@@ -317,12 +318,19 @@
     NSMutableDictionary *ret = [NSMutableDictionary dictionary];
     NSLock *lock = [[NSLock alloc] init];
     __block NSUInteger listedCount = 0;
+    __block NSUInteger consecutiveFailures = 0;
+    __block NSString *lastFailure = nil;
     dispatch_apply([dirs count], dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t idx) {
         @autoreleasepool {
             NSString *dir = [dirs objectAtIndex:idx];
             NSDictionary *itemsByName = nil;
             NSError *myError = nil;
-            for (int attempt = 1; attempt <= 3 && itemsByName == nil; attempt++) {
+            // When listing after listing fails, the cause is not the individual
+            // directory; stop retrying each one so the round isn't held up for long.
+            [lock lock];
+            int maxAttempts = consecutiveFailures >= LISTING_CONSECUTIVE_FAILURE_LIMIT ? 1 : 3;
+            [lock unlock];
+            for (int attempt = 1; attempt <= maxAttempts && itemsByName == nil; attempt++) {
                 if (attempt > 1) {
                     [NSThread sleepForTimeInterval:3.0 * attempt];
                 }
@@ -332,7 +340,10 @@
             if (itemsByName == nil) {
                 HSLogWarn(@"unable to list %@: %@", dir, myError);
                 [outFailedDirectories addObject:dir];
+                consecutiveFailures++;
+                lastFailure = [myError localizedDescription];
             } else {
+                consecutiveFailures = 0;
                 for (NSString *name in itemsByName) {
                     NSString *itemPath = [dir stringByAppendingPathComponent:name];
                     if ([theObjectPaths containsObject:itemPath]) {
@@ -346,6 +357,9 @@
             [self->_spinner setLabel:label];
         }
     });
+    if (outSampleFailure != NULL) {
+        *outSampleFailure = lastFailure;
+    }
     return ret;
 }
 
@@ -363,6 +377,7 @@
         unsigned long long requested = 0;
         unsigned long long alreadyRestoring = 0;
         unsigned long long failed = 0;
+        NSString *sampleFailure = nil;
         [Arq7ThawRequester requestRestoreOfObjectPaths:theObjectPaths
                                       targetConnection:self->_conn
                                                   days:self->_glacierRestoreDays
@@ -370,9 +385,13 @@
                                           showProgress:NO
                                              requested:&requested
                                      alreadyInProgress:&alreadyRestoring
-                                                failed:&failed];
+                                                failed:&failed
+                                         sampleFailure:&sampleFailure];
         [self->_spinner printLine:[NSString stringWithFormat:@"%@ finished: %llu requested or extended, %llu already restoring, %llu failed",
                                    theDescription, requested, alreadyRestoring, failed]];
+        if (failed > 0) {
+            [self->_spinner printLine:[NSString stringWithFormat:@"  the failed requests will be re-issued after the next status check; most recent error: %@", sampleFailure]];
+        }
         @synchronized(self) {
             self->_sweepInProgress = NO;
         }
@@ -504,7 +523,8 @@
             if ([objectPathsToCheck count] > 0) {
                 [_spinner start:@"checking restore status"];
                 NSMutableSet *failedDirectories = [NSMutableSet set];
-                NSDictionary *itemsByObjectPath = [self itemsForObjectPaths:objectPathsToCheck failedDirectories:failedDirectories];
+                NSString *listingFailure = nil;
+                NSDictionary *itemsByObjectPath = [self itemsForObjectPaths:objectPathsToCheck failedDirectories:failedDirectories sampleFailure:&listingFailure];
                 [_spinner stop];
 
                 NSMutableArray *objectPathsToRequest = [NSMutableArray array];
@@ -543,12 +563,16 @@
                 }
                 NSMutableSet *thawedAndNeeded = [NSMutableSet setWithSet:neededObjectPaths];
                 [thawedAndNeeded intersectSet:_readyObjectPaths];
-                if ([_archivedObjectPaths count] > 0)
-                printf("round %lu (%.1f hours elapsed): %lu objects thawed, %lu thawing, %lu not yet requested%s%s\n",
-                       (unsigned long)round, -[startDate timeIntervalSinceNow] / 3600.0,
-                       (unsigned long)[thawedAndNeeded count], (unsigned long)thawingCount, (unsigned long)[objectPathsToRequest count],
-                       [objectPathsToRequest count] == 0 ? "" : (sweepStarted ? " (requesting them in the background)" : " (request sweep still running)"),
-                       unknownCount > 0 ? "; some directories could not be listed and will be re-checked" : "");
+                if ([_archivedObjectPaths count] > 0 || unknownCount > 0) {
+                    printf("round %lu (%.1f hours elapsed): %lu objects thawed, %lu thawing, %lu not yet requested%s\n",
+                           (unsigned long)round, -[startDate timeIntervalSinceNow] / 3600.0,
+                           (unsigned long)[thawedAndNeeded count], (unsigned long)thawingCount, (unsigned long)[objectPathsToRequest count],
+                           [objectPathsToRequest count] == 0 ? "" : (sweepStarted ? " (requesting them in the background)" : " (request sweep still running)"));
+                }
+                if (unknownCount > 0) {
+                    printf("  status unknown for %lu objects: %lu directories could not be listed and will be re-checked next round; most recent error: %s\n",
+                           (unsigned long)unknownCount, (unsigned long)[failedDirectories count], [listingFailure UTF8String]);
+                }
                 fflush(stdout);
             }
 

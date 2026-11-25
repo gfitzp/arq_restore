@@ -254,8 +254,13 @@
                   alreadyInProgress:(unsigned long long *)outAlreadyInProgress
                              failed:(unsigned long long *)outFailed {
     [self requestRestoreOfObjectPaths:theObjectPaths targetConnection:theConn days:theDays tier:theTier showProgress:YES
-                            requested:outRequested alreadyInProgress:outAlreadyInProgress failed:outFailed];
+                            requested:outRequested alreadyInProgress:outAlreadyInProgress failed:outFailed sampleFailure:NULL];
 }
+
+// When this many requests in a row fail, the cause is not the individual objects
+// (no network, rejected credentials...), so the rest of the pass is skipped rather
+// than failing every remaining request within seconds.
+#define THAW_REQUEST_CONSECUTIVE_FAILURE_LIMIT (50)
 
 + (void)requestRestoreOfObjectPaths:(NSArray *)theObjectPaths
                    targetConnection:(TargetConnection *)theConn
@@ -264,9 +269,11 @@
                        showProgress:(BOOL)theShowProgress
                           requested:(unsigned long long *)outRequested
                   alreadyInProgress:(unsigned long long *)outAlreadyInProgress
-                             failed:(unsigned long long *)outFailed {
+                             failed:(unsigned long long *)outFailed
+                      sampleFailure:(NSString **)outSampleFailure {
     __block unsigned long long requestedCount = 0;
     __block unsigned long long alreadyInProgressCount = 0;
+    __block NSString *lastFailure = nil;
     NSArray *pendingPaths = theObjectPaths;
     NSDictionary *errorDescriptionsByPath = [NSDictionary dictionary];
     for (int pass = 0; pass <= THAW_REQUEST_RETRY_PASSES && [pendingPaths count] > 0; pass++) {
@@ -282,19 +289,38 @@
         NSMutableDictionary *passErrors = [NSMutableDictionary dictionary];
         __block unsigned long long done = 0;
         NSLock *statsLock = [[NSLock alloc] init];
+        __block NSUInteger consecutiveFailures = 0;
         dispatch_apply([passPaths count], dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t idx) {
             NSString *objectPath = [passPaths objectAtIndex:idx];
+            [statsLock lock];
+            BOOL skip = consecutiveFailures >= THAW_REQUEST_CONSECUTIVE_FAILURE_LIMIT;
+            if (skip) {
+                [passErrors setObject:[NSString stringWithFormat:@"not attempted after %d consecutive failures (%@)",
+                                       THAW_REQUEST_CONSECUTIVE_FAILURE_LIMIT, lastFailure] forKey:objectPath];
+            }
+            [statsLock unlock];
+            if (skip) {
+                return;
+            }
             BOOL alreadyRestoredOrRestoring = NO;
             NSError *myError = nil;
             BOOL ok = [theConn restoreObjectAtPath:objectPath forDays:theDays tier:theTier alreadyRestoredOrRestoring:&alreadyRestoredOrRestoring delegate:nil error:&myError];
             [statsLock lock];
             if (!ok) {
                 NSString *description = [myError localizedDescription];
-                [passErrors setObject:(description != nil ? description : @"unknown error") forKey:objectPath];
-            } else if (alreadyRestoredOrRestoring) {
-                alreadyInProgressCount++;
+                if (description == nil) {
+                    description = @"unknown error";
+                }
+                [passErrors setObject:description forKey:objectPath];
+                lastFailure = description;
+                consecutiveFailures++;
             } else {
-                requestedCount++;
+                consecutiveFailures = 0;
+                if (alreadyRestoredOrRestoring) {
+                    alreadyInProgressCount++;
+                } else {
+                    requestedCount++;
+                }
             }
             done++;
             if (theShowProgress && done % 1000 == 0) {
@@ -321,6 +347,9 @@
     }
     if (outFailed != NULL) {
         *outFailed = [errorDescriptionsByPath count];
+    }
+    if (outSampleFailure != NULL) {
+        *outSampleFailure = [errorDescriptionsByPath count] > 0 ? lastFailure : nil;
     }
 }
 @end
