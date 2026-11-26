@@ -15,6 +15,8 @@
 #import "Item.h"
 #import "ByteSize.h"
 #import "Spinner.h"
+#import "SHA256Hash.h"
+#import "NSString_extra.h"
 #include <sys/stat.h>
 #include <utime.h>
 
@@ -694,8 +696,16 @@
 }
 
 - (BOOL)restoreFile:(Arq7Node *)theNode toPath:(NSString *)thePath error:(NSError **)error {
-    // Assemble file data from dataBlobLocs.
+    // Assemble file data from dataBlobLocs into a hidden temporary file beside the
+    // destination, and rename it into place only once all of its data is written.
+    // An interrupted restore therefore never leaves a partial file under the real
+    // name (which the resume check, comparing sizes only, could mistake for done).
+    // The temporary name is derived from the file name, so a re-run reuses it.
     NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *finalPath = thePath;
+    NSData *nameHash = [SHA256Hash hashData:[[finalPath lastPathComponent] dataUsingEncoding:NSUTF8StringEncoding]];
+    NSString *tempName = [NSString stringWithFormat:@".arq_restore-%@.partial", [[NSString hexStringWithData:nameHash] substringToIndex:16]];
+    thePath = [[finalPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:tempName];
 
     if (![fm createFileAtPath:thePath contents:nil attributes:nil]) {
         // File may already exist; open it for writing.
@@ -767,6 +777,7 @@
     [fh closeFile];
 
     if (!success) {
+        [fm removeItemAtPath:thePath error:NULL];
         return NO;
     }
 
@@ -785,6 +796,16 @@
             [xattrSet applyToFile:thePath error:&myError];
         }
     }
+
+    // The data and extended attributes are complete: move the file into place.
+    // (Metadata is applied afterwards because a locked file can't be renamed.)
+    if (rename([thePath fileSystemRepresentation], [finalPath fileSystemRepresentation]) != 0) {
+        int errnum = errno;
+        [fm removeItemAtPath:thePath error:NULL];
+        SETNSERROR([self errorDomain], -1, @"failed to move restored file into place at %@: %s", finalPath, strerror(errnum));
+        return NO;
+    }
+    thePath = finalPath;
 
     // Apply file metadata.
     if (![self applyMetadata:theNode toPath:thePath isDirectory:NO error:error]) {
