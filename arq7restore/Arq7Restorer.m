@@ -725,6 +725,7 @@
     }
 
     BOOL success = YES;
+    NSError *blobError = nil;   // strong: must outlive the per-blob autorelease pools
     if ([theNode isSparse]) {
         // Sparse file (Tree version >= 4): the data blobs contain only the non-hole
         // regions; the holes list gives the zero ranges. Seeking past written data
@@ -733,7 +734,10 @@
         NSUInteger holeIndex = 0;
         unsigned long long logicalOffset = 0;
         for (Arq7BlobLoc *blobLoc in [theNode dataBlobLocs]) {
-            NSData *blobData = [_blobReader dataForBlobLoc:blobLoc error:error];
+            // Drain per blob: without this, every blob of the file (plus its encrypted
+            // and compressed copies) stays in memory until the whole file is written.
+            @autoreleasepool {
+            NSData *blobData = [_blobReader dataForBlobLoc:blobLoc error:&blobError];
             if (blobData == nil) {
                 success = NO;
                 break;
@@ -759,25 +763,31 @@
                 logicalOffset += writeLength;
                 dataOffset += writeLength;
             }
+            }
         }
         if (success) {
             [fh truncateFileAtOffset:[theNode sparseLogicalSize]];
         }
     } else {
         for (Arq7BlobLoc *blobLoc in [theNode dataBlobLocs]) {
-            NSData *blobData = [_blobReader dataForBlobLoc:blobLoc error:error];
-            if (blobData == nil) {
-                success = NO;
-                break;
+            @autoreleasepool {
+                NSData *blobData = [_blobReader dataForBlobLoc:blobLoc error:&blobError];
+                if (blobData == nil) {
+                    success = NO;
+                    break;
+                }
+                [self noteFetchedBytes:[blobLoc length]];
+                [fh writeData:blobData];
             }
-            [self noteFetchedBytes:[blobLoc length]];
-            [fh writeData:blobData];
         }
     }
     [fh closeFile];
 
     if (!success) {
         [fm removeItemAtPath:thePath error:NULL];
+        if (error != NULL) {
+            *error = blobError;
+        }
         return NO;
     }
 
