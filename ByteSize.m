@@ -41,10 +41,8 @@
         return [NSString stringWithFormat:@"%1.1f MB", ((double)value / 1000000.0)];
     } else if (value > 1000L) {
         return [NSString stringWithFormat:@"%1.1f KB", ((double)value) / 1000.0];
-    } else if (value > 0) {
-        return [NSString stringWithFormat:@"%qu byte%@", value, (value == 0 ? @"" : @"s")];
     }
-    return @"0";
+    return [NSString stringWithFormat:@"%qu byte%@", value, (value == 1 ? @"" : @"s")];
 }
 
 @end
